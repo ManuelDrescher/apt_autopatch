@@ -12,12 +12,12 @@ Running blind `apt upgrade` commands on servers or workstations makes it easy to
 
 ## Key Features
 
-- **System Snapshot:** Displays hostname, OS version, running kernel, and free disk space on `/` before starting.
-- **Lock-Aware Execution:** Automatically detects and waits for running background package managers (`apt`, `apt-get`, `dpkg`, `unattended-upgrades`) to release their lock.
-- **Parallel Changelog Preview:** Fetches package descriptions in one batch and pulls recent changelog entries across 8 parallel workers (with a 10-second per-package timeout and live spinner).
+- **System Dashboard:** Displays hostname, privilege mode (`root`/`sudo`/`doas`), OS version, running kernel, uptime, and a color-coded disk usage bar for `/` before starting.
+- **Lock-Aware Execution:** Automatically detects running background package managers (`apt`, `apt-get`, `dpkg`, `unattended-upgrades`) and waits with an animated live timer until the lock is released.
+- **Parallel Changelog Preview:** Fetches package descriptions in one batch and pulls recent changelog entries across 8 parallel workers (with a 10-second per-package timeout and a live progress bar).
 - **Review-Before-Upgrade Gate:** Renders color-coded package cards (`old version → new version`, description, and changelog highlights) and pauses so you can inspect everything or abort with `Ctrl+C` before upgrading.
-- **Automated Cleanup & SSD TRIM:** Purges unused dependencies, clears the APT cache, and runs `fstrim` (gracefully skipping if unsupported, such as in containers).
-- **Smart Reboot Management:** Detects `/var/run/reboot-required`, lists the exact packages that triggered it, and lets you reboot immediately, schedule a reboot for a specific time (`HH:MM`), or postpone it.
+- **Automated Cleanup & SSD TRIM:** Purges unused dependencies, clears the APT cache, and runs `fstrim` (gracefully skipping if unavailable or unsupported, such as in containers).
+- **Summary & Smart Reboot Management:** Displays total runtime and disk space delta (before vs. after), detects `/var/run/reboot-required` with triggering packages, and lets you reboot with a countdown, schedule a reboot (`HH:MM`), or postpone it.
 - **Safe Cleanup on Exit:** Uses strict Bash error handling (`set -eEuo pipefail`) and an `EXIT` trap to stop spinners, restore cursor visibility, and remove temporary files.
 - **No `sudo` Required as Root:** Runs directly when executed as `root` (e.g., on minimal Debian installs or LXC containers), and automatically falls back to `sudo` or `doas` for regular users.
 
