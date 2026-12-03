@@ -19,10 +19,11 @@ Running blind `apt upgrade` commands on servers or workstations makes it easy to
 - **Automated Cleanup & SSD TRIM:** Purges unused dependencies, clears the APT cache, and runs `fstrim` (gracefully skipping if unsupported, such as in containers).
 - **Smart Reboot Management:** Detects `/var/run/reboot-required`, lists the exact packages that triggered it, and lets you reboot immediately, schedule a reboot for a specific time (`HH:MM`), or postpone it.
 - **Safe Cleanup on Exit:** Uses strict Bash error handling (`set -eEuo pipefail`) and an `EXIT` trap to stop spinners, restore cursor visibility, and remove temporary files.
+- **No `sudo` Required as Root:** Runs directly when executed as `root` (e.g., on minimal Debian installs or LXC containers), and automatically falls back to `sudo` or `doas` for regular users.
 
 ## Optional: Make Available Globally
 
-To run `apt_autopatch` from any directory:
+To run `apt_autopatch` from any directory (omit `sudo` if running as `root`):
 
 ```bash
 sudo install -m 755 apt_autopatch.sh /usr/local/bin/apt_autopatch

@@ -27,6 +27,35 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# --- ENVIRONMENT & PRIVILEGE ESCALATION ---
+# Ensure sbin directories are in PATH (e.g., after 'su' without '-')
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+
+if ! command -v apt >/dev/null 2>&1; then
+    echo -e "\n  ${C_ERR}${ICON_ERR} 'apt' not found. This script is intended for Debian/Debian-based systems.${C_RESET}\n"
+    exit 1
+fi
+
+if [ "$EUID" -eq 0 ]; then
+    PRIV_CMD=""
+elif command -v sudo >/dev/null 2>&1; then
+    PRIV_CMD="sudo"
+elif command -v doas >/dev/null 2>&1; then
+    PRIV_CMD="doas"
+else
+    echo -e "\n  ${C_ERR}${ICON_ERR} Root privileges are required, but neither 'sudo' nor 'doas' is installed.${C_RESET}"
+    echo -e "  ${C_DIM}Please run this script as root or install sudo.${C_RESET}\n"
+    exit 1
+fi
+
+run_root() {
+    if [ -n "$PRIV_CMD" ]; then
+        "$PRIV_CMD" "$@"
+    else
+        "$@"
+    fi
+}
+
 # --- LAYOUT HELPER FUNCTIONS ---
 print_step() {
     local STEP_NUM="$1"
@@ -63,7 +92,7 @@ stop_spinner() {
 # ==============================================================================
 # START HEADER & SYSTEM OVERVIEW
 # ==============================================================================
-clear
+clear 2>/dev/null || true
 OS_PRETTY=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || echo "Linux")
 KERNEL_VER=$(uname -r)
 DISK_INFO=$(df -h / | awk 'NR==2 {print $4 " free of " $2 " (" $5 " used)"}')
@@ -83,6 +112,21 @@ if [[ -n "$START_CONF" && ! "$START_CONF" =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
+# Validate root privileges upfront before starting maintenance
+if [ "$PRIV_CMD" = "sudo" ]; then
+    if ! sudo -v; then
+        echo -e "\n  ${C_ERR}${ICON_ERR} Insufficient privileges: unable to obtain sudo permissions.${C_RESET}"
+        echo -e "  ${C_DIM}Please run this script as root or with a user that has sudo access.${C_RESET}\n"
+        exit 1
+    fi
+elif [ "$PRIV_CMD" = "doas" ]; then
+    if ! doas true; then
+        echo -e "\n  ${C_ERR}${ICON_ERR} Insufficient privileges: unable to obtain doas permissions.${C_RESET}"
+        echo -e "  ${C_DIM}Please run this script as root or with a user that has doas access.${C_RESET}\n"
+        exit 1
+    fi
+fi
+
 # Wait if another apt/dpkg process holds a lock
 while pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; do
     echo -e "\n  ${C_WARN}${ICON_WARN} Background package manager active – waiting for lock release...${C_RESET}"
@@ -93,7 +137,7 @@ done
 # STEP 1: UPDATE PACKAGE LISTS
 # ==============================================================================
 print_step "1/5" "Updating package lists (apt update)"
-sudo apt update
+run_root apt update
 
 # ==============================================================================
 # STEP 2: ANALYZE AVAILABLE UPDATES & CHANGELOGS
@@ -182,13 +226,13 @@ if [ "$TOTAL_PKGS" -gt 0 ]; then
     # STEP 3: UPGRADE SYSTEM
     # ==========================================================================
     print_step "3/5" "Upgrading system (apt full-upgrade)"
-    sudo apt full-upgrade
+    run_root apt full-upgrade
 
     # ==========================================================================
     # STEP 4: CLEAN UP SYSTEM
     # ==========================================================================
     print_step "4/5" "Removing unused packages & cleaning cache"
-    sudo apt --purge autoremove && sudo apt clean
+    run_root apt --purge autoremove && run_root apt clean
 else
     echo -e "  ${C_OK}${ICON_OK} System is already up to date – no package updates available.${C_RESET}"
 fi
@@ -197,7 +241,11 @@ fi
 # STEP 5: OPTIMIZE FILE SYSTEM (SSD TRIM)
 # ==============================================================================
 print_step "5/5" "Optimizing file system (fstrim)"
-sudo fstrim -av || echo -e "  ${C_DIM}fstrim skipped (not supported on this file system/container).${C_RESET}"
+if command -v fstrim >/dev/null 2>&1; then
+    run_root fstrim -av || echo -e "  ${C_DIM}fstrim skipped (not supported on this file system/container).${C_RESET}"
+else
+    echo -e "  ${C_DIM}fstrim skipped (not installed on this system).${C_RESET}"
+fi
 
 # ==============================================================================
 # COMPLETION & REBOOT CHECK
@@ -219,14 +267,14 @@ if [ -f /var/run/reboot-required ]; then
             [Nn])
                 echo -e "\n  ${C_OK}${ICON_OK} System is rebooting now...${C_RESET}\n"
                 sleep 2
-                sudo shutdown -r now
+                run_root shutdown -r now
                 break
                 ;;
             [Tt])
                 read -r -p "$(echo -e "  ${C_ACCENT}${ICON_ARROW}${C_RESET} Desired reboot time ${C_DIM}(HH:MM)${C_RESET}: ")" time
                 if [[ "$time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
                     echo ""
-                    sudo shutdown -r "$time"
+                    run_root shutdown -r "$time"
                     echo -e "  ${C_OK}${ICON_OK} Reboot scheduled for ${C_BOLD}${time}${C_RESET}${C_OK}.${C_RESET}\n"
                     sleep 2
                     break
