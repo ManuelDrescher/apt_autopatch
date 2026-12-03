@@ -84,11 +84,8 @@ print_step() {
 }
 
 get_disk_metrics() {
-    # Outputs: free_human|total_human|used_pct|avail_kb
-    local H_LINE K_AVAIL
-    H_LINE=$(LC_ALL=C df -Ph / | awk 'NR==2 {gsub(/%/,"",$5); print $4 "|" $2 "|" $5}')
-    K_AVAIL=$(LC_ALL=C df -Pk / | awk 'NR==2 {print $4}')
-    printf "%s|%s\n" "$H_LINE" "$K_AVAIL"
+    # Outputs: free_human|total_human|used_pct
+    LC_ALL=C df -Ph / | awk 'NR==2 {gsub(/%/,"",$5); print $4 "|" $2 "|" $5}'
 }
 
 render_disk_bar() {
@@ -128,33 +125,6 @@ format_duration() {
     else
         printf "%ds" "$REM"
     fi
-}
-
-format_kb_delta() {
-    local DIFF_KB="$1"
-    if [ "$DIFF_KB" -eq 0 ]; then
-        printf "${C_DIM}unchanged${C_RESET}"
-        return
-    fi
-    local ABS_KB="$DIFF_KB"
-    local SIGN="+"
-    local LABEL="freed"
-    local COLOR="$C_OK"
-    if [ "$DIFF_KB" -lt 0 ]; then
-        ABS_KB=$(( -DIFF_KB ))
-        SIGN="-"
-        LABEL="used"
-        COLOR="$C_WARN"
-    fi
-    local HUMAN
-    if [ "$ABS_KB" -ge 1048576 ]; then
-        HUMAN=$(awk -v kb="$ABS_KB" 'BEGIN {printf "%.2f GB", kb/1048576}')
-    elif [ "$ABS_KB" -ge 1024 ]; then
-        HUMAN=$(awk -v kb="$ABS_KB" 'BEGIN {printf "%.1f MB", kb/1024}')
-    else
-        HUMAN="${ABS_KB} KB"
-    fi
-    printf "${COLOR}%s%s %s${C_RESET}" "$SIGN" "$HUMAN" "$LABEL"
 }
 
 start_progress_bar() {
@@ -226,9 +196,8 @@ UPTIME_STR=$(awk '{
     print out
 }' /proc/uptime 2>/dev/null || echo "unknown")
 
-IFS='|' read -r DISK_FREE_BEFORE DISK_TOTAL_BEFORE DISK_PCT_BEFORE DISK_AVAIL_BEFORE_KB <<< "$(get_disk_metrics)"
-DISK_AVAIL_BEFORE_KB="${DISK_AVAIL_BEFORE_KB:-0}"
-DISK_BAR_BEFORE=$(render_disk_bar "$DISK_PCT_BEFORE" 20)
+IFS='|' read -r DISK_FREE DISK_TOTAL DISK_PCT <<< "$(get_disk_metrics)"
+DISK_BAR=$(render_disk_bar "$DISK_PCT" 20)
 
 echo ""
 echo -e "${C_ACCENT}╭──────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -237,7 +206,7 @@ echo -e "${C_ACCENT}╰───────────────────
 echo -e "  ${C_DIM}Host:${C_RESET}      ${C_BOLD}${HOSTNAME}${C_RESET}  ${C_DIM}(${C_RESET}${PRIV_LABEL}${C_DIM})${C_RESET}"
 echo -e "  ${C_DIM}System:${C_RESET}    ${OS_PRETTY} ${C_DIM}(${KERNEL_VER})${C_RESET}"
 echo -e "  ${C_DIM}Uptime:${C_RESET}    ${UPTIME_STR}"
-echo -e "  ${C_DIM}Disk (/):${C_RESET}  ${DISK_BAR_BEFORE}  ${C_DIM}(${DISK_FREE_BEFORE} free of ${DISK_TOTAL_BEFORE})${C_RESET}"
+echo -e "  ${C_DIM}Disk (/):${C_RESET}  ${DISK_BAR}  ${C_DIM}(${DISK_FREE} free of ${DISK_TOTAL})${C_RESET}"
 echo ""
 
 read -r -p "$(echo -e "  ${C_WARN}${ICON_ARROW}${C_RESET} Automatically update and clean the system now? ${C_BOLD}[Y/n]${C_RESET}: ")" START_CONF
@@ -403,15 +372,9 @@ fi
 # COMPLETION SUMMARY & REBOOT CHECK
 # ==============================================================================
 DURATION_STR=$(format_duration "$SECONDS")
-IFS='|' read -r DISK_FREE_AFTER DISK_TOTAL_AFTER DISK_PCT_AFTER DISK_AVAIL_AFTER_KB <<< "$(get_disk_metrics)"
-DISK_AVAIL_AFTER_KB="${DISK_AVAIL_AFTER_KB:-0}"
-DISK_DIFF_KB=$(( DISK_AVAIL_AFTER_KB - DISK_AVAIL_BEFORE_KB ))
-DISK_DELTA_STR=$(format_kb_delta "$DISK_DIFF_KB")
-DISK_BAR_AFTER=$(render_disk_bar "$DISK_PCT_AFTER" 20)
 
 print_summary_stats() {
     echo -e "  ${C_DIM}Duration:${C_RESET}  ${C_BOLD}${DURATION_STR}${C_RESET}   ${C_DIM}│   Packages:${C_RESET} ${C_BOLD}${TOTAL_PKGS}${C_RESET}"
-    echo -e "  ${C_DIM}Disk (/):${C_RESET}  ${DISK_BAR_AFTER}  ${C_DIM}(${DISK_FREE_AFTER} free, ${C_RESET}${DISK_DELTA_STR}${C_DIM})${C_RESET}"
 }
 
 echo ""
