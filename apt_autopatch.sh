@@ -1,40 +1,48 @@
 #!/usr/bin/env bash
 
 # Exit on error, undefined vars, pipe failures
-set -eEuo pipefail
+set -euo pipefail
 
-# --- COLORS & SYMBOLS (consistent across terminal clients) ---
-C_ACCENT="\033[1;36m"   # Bold cyan (borders, steps, accents)
-C_BOLD="\033[1;37m"     # Bold white (titles, package names)
-C_DIM="\033[2;37m"      # Dim gray (dividers, secondary info)
-C_OK="\033[1;32m"       # Bold green (success, new version)
-C_WARN="\033[1;33m"     # Bold yellow (notices, prompts, upgrade)
-C_ERR="\033[1;31m"      # Bold red (errors, old version, reboot)
-C_RESET="\033[0m"
+# --- COLORS & SYMBOLS (ANSI-C quoting avoids echo -e and printf SC2059) ---
+C_ACCENT=$'\033[1;36m'   # Bold cyan (borders, steps, accents)
+C_BOLD=$'\033[1;37m'     # Bold white (titles, package names)
+C_DIM=$'\033[2;37m'      # Dim gray (dividers, secondary info)
+C_OK=$'\033[1;32m'       # Bold green (success, new version)
+C_WARN=$'\033[1;33m'     # Bold yellow (notices, prompts, upgrade)
+C_ERR=$'\033[1;31m'      # Bold red (errors, old version, reboot)
+C_RESET=$'\033[0m'
 
 ICON_OK="✔"
 ICON_ERR="✖"
 ICON_WARN="⚠"
 ICON_ARROW="▸"
 
-TMP_CL_DIR=$(mktemp -d /tmp/apt_changelogs_XXXXXX)
+TMP_CL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/apt_changelogs_XXXXXX")
 PROGRESS_PID=""
 
 cleanup() {
     if [ -n "$PROGRESS_PID" ]; then
         kill "$PROGRESS_PID" 2>/dev/null || true
+        wait "$PROGRESS_PID" 2>/dev/null || true
+        PROGRESS_PID=""
+        printf '\r\033[K\n'
     fi
     tput cnorm 2>/dev/null || true
-    rm -rf "$TMP_CL_DIR"
+    if [ -n "${TMP_CL_DIR:-}" ] && [ -d "$TMP_CL_DIR" ]; then
+        rm -rf -- "${TMP_CL_DIR:?}"
+    fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- ENVIRONMENT & PRIVILEGE ESCALATION ---
 # Ensure sbin directories are in PATH (e.g., after 'su' without '-')
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
 if ! command -v apt >/dev/null 2>&1; then
-    echo -e "\n  ${C_ERR}${ICON_ERR} 'apt' not found. This script is intended for Debian/Debian-based systems.${C_RESET}\n"
+    printf '\n  %s%s '\''apt'\'' not found. This script is intended for Debian/Debian-based systems.%s\n\n' \
+        "$C_ERR" "$ICON_ERR" "$C_RESET"
     exit 1
 fi
 
@@ -50,8 +58,9 @@ elif command -v doas >/dev/null 2>&1; then
     CUR_USER="${USER:-$(id -un 2>/dev/null || echo "user")}"
     PRIV_LABEL="${C_WARN}${CUR_USER} via doas${C_RESET}"
 else
-    echo -e "\n  ${C_ERR}${ICON_ERR} Root privileges are required, but neither 'sudo' nor 'doas' is installed.${C_RESET}"
-    echo -e "  ${C_DIM}Please run this script as root or install sudo.${C_RESET}\n"
+    printf '\n  %s%s Root privileges are required, but neither '\''sudo'\'' nor '\''doas'\'' is installed.%s\n' \
+        "$C_ERR" "$ICON_ERR" "$C_RESET"
+    printf '  %sPlease run this script as root or install sudo.%s\n\n' "$C_DIM" "$C_RESET"
     exit 1
 fi
 
@@ -61,6 +70,30 @@ run_root() {
     else
         "$@"
     fi
+}
+
+is_apt_locked() {
+    local lock_files=()
+    local f
+    for f in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
+        if [ -e "$f" ]; then
+            lock_files+=("$f")
+        fi
+    done
+    # Prefer host-local lock file inspection (avoids LXC false positives on Proxmox hosts)
+    if [ "${#lock_files[@]}" -gt 0 ] && command -v fuser >/dev/null 2>&1; then
+        if run_root fuser "${lock_files[@]}" >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
+    fi
+    return 1
 }
 
 # --- UI & LAYOUT HELPER FUNCTIONS ---
@@ -79,8 +112,8 @@ print_step() {
             PIPS+="${C_DIM}○${C_RESET}"
         fi
     done
-    echo ""
-    echo -e "${C_ACCENT}━━ [${CUR}/${TOT}]${C_RESET} ${PIPS}  ${C_BOLD}${TITLE}${C_RESET}"
+    printf '\n%s━━ [%s/%s]%s %s  %s%s%s\n' \
+        "$C_ACCENT" "$CUR" "$TOT" "$C_RESET" "$PIPS" "$C_BOLD" "$TITLE" "$C_RESET"
 }
 
 get_disk_metrics() {
@@ -91,8 +124,9 @@ get_disk_metrics() {
 render_disk_bar() {
     local PCT="${1//[^0-9]/}"
     PCT="${PCT:-0}"
+    local PCT_DEC=$(( 10#$PCT ))
     local WIDTH="${2:-20}"
-    local FILLED=$(( PCT * WIDTH / 100 ))
+    local FILLED=$(( PCT_DEC * WIDTH / 100 ))
     if [ "$FILLED" -gt "$WIDTH" ]; then
         FILLED="$WIDTH"
     fi
@@ -108,12 +142,13 @@ render_disk_bar() {
         BAR_EMPTY="${BAR_EMPTY// /░}"
     fi
     local BAR_COLOR="$C_OK"
-    if [ "$PCT" -ge 90 ]; then
+    if [ "$PCT_DEC" -ge 90 ]; then
         BAR_COLOR="$C_ERR"
-    elif [ "$PCT" -ge 70 ]; then
+    elif [ "$PCT_DEC" -ge 70 ]; then
         BAR_COLOR="$C_WARN"
     fi
-    printf "${C_DIM}[${C_RESET}${BAR_COLOR}%s${C_DIM}%s]${C_RESET} ${BAR_COLOR}%d%%${C_RESET}" "$BAR_FILL" "$BAR_EMPTY" "$PCT"
+    printf '%s[%s%s%s%s%s]%s %s%d%%%s' \
+        "$C_DIM" "$C_RESET" "$BAR_COLOR" "$BAR_FILL" "$C_DIM" "$BAR_EMPTY" "$C_RESET" "$BAR_COLOR" "$PCT_DEC" "$C_RESET"
 }
 
 format_duration() {
@@ -121,9 +156,9 @@ format_duration() {
     local MINS=$(( SECS / 60 ))
     local REM=$(( SECS % 60 ))
     if [ "$MINS" -gt 0 ]; then
-        printf "%dm %ds" "$MINS" "$REM"
+        printf '%dm %ds' "$MINS" "$REM"
     else
-        printf "%ds" "$REM"
+        printf '%ds' "$REM"
     fi
 }
 
@@ -160,8 +195,10 @@ start_progress_bar() {
                 printf -v BAR_EMPTY '%*s' "$EMPTY" ''
                 BAR_EMPTY="${BAR_EMPTY// /░}"
             fi
-            printf "\r\033[K  ${C_ACCENT}%s${C_RESET} %s  ${C_DIM}[${C_RESET}${C_OK}%s${C_DIM}%s]${C_RESET} ${C_BOLD}%3d%%${C_RESET} ${C_DIM}(%d/%d)${C_RESET}" \
-                "${FRAMES[$i]}" "$MSG" "$BAR_FILL" "$BAR_EMPTY" "$PCT" "$DONE" "$TOTAL"
+            printf '\r\033[K  %s%s%s %s  %s[%s%s%s%s%s]%s %s%3d%%%s %s(%d/%d)%s' \
+                "$C_ACCENT" "${FRAMES[$i]}" "$C_RESET" "$MSG" \
+                "$C_DIM" "$C_RESET" "$C_OK" "$BAR_FILL" "$C_DIM" "$BAR_EMPTY" "$C_RESET" \
+                "$C_BOLD" "$PCT" "$C_RESET" "$C_DIM" "$DONE" "$TOTAL" "$C_RESET"
             i=$(( (i + 1) % ${#FRAMES[@]} ))
             sleep 0.1
         done
@@ -175,7 +212,7 @@ stop_progress_bar() {
         wait "$PROGRESS_PID" 2>/dev/null || true
         PROGRESS_PID=""
     fi
-    printf "\r\033[K"
+    printf '\r\033[K'
     tput cnorm 2>/dev/null || true
 }
 
@@ -183,7 +220,9 @@ stop_progress_bar() {
 # START HEADER & SYSTEM OVERVIEW
 # ==============================================================================
 clear 2>/dev/null || true
-OS_PRETTY=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || echo "Linux")
+HOST_DISPLAY="${HOSTNAME:-$(hostname 2>/dev/null || echo "unknown")}"
+OS_PRETTY=$(awk '/^PRETTY_NAME=/{sub(/^PRETTY_NAME=/, ""); gsub(/^"|"$/, ""); print; exit}' /etc/os-release 2>/dev/null || true)
+OS_PRETTY="${OS_PRETTY:-Linux}"
 KERNEL_VER=$(uname -r)
 UPTIME_STR=$(awk '{
     d = int($1 / 86400)
@@ -196,22 +235,29 @@ UPTIME_STR=$(awk '{
     print out
 }' /proc/uptime 2>/dev/null || echo "unknown")
 
-IFS='|' read -r DISK_FREE DISK_TOTAL DISK_PCT <<< "$(get_disk_metrics)"
+DISK_FREE="unknown"
+DISK_TOTAL="unknown"
+DISK_PCT="0"
+if DISK_METRICS=$(get_disk_metrics 2>/dev/null) && [ -n "$DISK_METRICS" ]; then
+    IFS='|' read -r DISK_FREE DISK_TOTAL DISK_PCT <<< "$DISK_METRICS"
+fi
 DISK_BAR=$(render_disk_bar "$DISK_PCT" 20)
 
-echo ""
-echo -e "${C_ACCENT}╭──────────────────────────────────────────────────────────────────────╮${C_RESET}"
-echo -e "${C_ACCENT}│${C_RESET}  ${C_BOLD}SYSTEM AUTO-PATCH & MAINTENANCE${C_RESET}                                     ${C_ACCENT}│${C_RESET}"
-echo -e "${C_ACCENT}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
-echo -e "  ${C_DIM}Host:${C_RESET}      ${C_BOLD}${HOSTNAME}${C_RESET}  ${C_DIM}(${C_RESET}${PRIV_LABEL}${C_DIM})${C_RESET}"
-echo -e "  ${C_DIM}System:${C_RESET}    ${OS_PRETTY} ${C_DIM}(${KERNEL_VER})${C_RESET}"
-echo -e "  ${C_DIM}Uptime:${C_RESET}    ${UPTIME_STR}"
-echo -e "  ${C_DIM}Disk (/):${C_RESET}  ${DISK_BAR}  ${C_DIM}(${DISK_FREE} free of ${DISK_TOTAL})${C_RESET}"
-echo ""
+printf '\n'
+printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_ACCENT" "$C_RESET"
+printf '%s│%s  %sSYSTEM AUTO-PATCH & MAINTENANCE%s                                     %s│%s\n' "$C_ACCENT" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_ACCENT" "$C_RESET"
+printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_ACCENT" "$C_RESET"
+printf '  %sHost:%s      %s%s%s  %s(%s%s%s)%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$HOST_DISPLAY" "$C_RESET" "$C_DIM" "$C_RESET" "$PRIV_LABEL" "$C_DIM" "$C_RESET"
+printf '  %sSystem:%s    %s %s(%s)%s\n' "$C_DIM" "$C_RESET" "$OS_PRETTY" "$C_DIM" "$KERNEL_VER" "$C_RESET"
+printf '  %sUptime:%s    %s\n' "$C_DIM" "$C_RESET" "$UPTIME_STR"
+printf '  %sDisk (/):%s  %s  %s(%s free of %s)%s\n\n' "$C_DIM" "$C_RESET" "$DISK_BAR" "$C_DIM" "$DISK_FREE" "$DISK_TOTAL" "$C_RESET"
 
-read -r -p "$(echo -e "  ${C_WARN}${ICON_ARROW}${C_RESET} Automatically update and clean the system now? ${C_BOLD}[Y/n]${C_RESET}: ")" START_CONF
+if ! read -r -p "  ${C_WARN}${ICON_ARROW}${C_RESET} Automatically update and clean the system now? ${C_BOLD}[Y/n]${C_RESET}: " START_CONF; then
+    printf '\n  %sOperation canceled.%s\n\n' "$C_DIM" "$C_RESET"
+    exit 0
+fi
 if [[ -n "$START_CONF" && ! "$START_CONF" =~ ^[Yy]$ ]]; then
-    echo -e "\n  ${C_DIM}Operation canceled.${C_RESET}\n"
+    printf '\n  %sOperation canceled.%s\n\n' "$C_DIM" "$C_RESET"
     exit 0
 fi
 
@@ -221,36 +267,37 @@ SECONDS=0
 # Validate root privileges upfront before starting maintenance
 if [ "$PRIV_CMD" = "sudo" ]; then
     if ! sudo -v; then
-        echo -e "\n  ${C_ERR}${ICON_ERR} Insufficient privileges: unable to obtain sudo permissions.${C_RESET}"
-        echo -e "  ${C_DIM}Please run this script as root or with a user that has sudo access.${C_RESET}\n"
+        printf '\n  %s%s Insufficient privileges: unable to obtain sudo permissions.%s\n' "$C_ERR" "$ICON_ERR" "$C_RESET"
+        printf '  %sPlease run this script as root or with a user that has sudo access.%s\n\n' "$C_DIM" "$C_RESET"
         exit 1
     fi
 elif [ "$PRIV_CMD" = "doas" ]; then
     if ! doas true; then
-        echo -e "\n  ${C_ERR}${ICON_ERR} Insufficient privileges: unable to obtain doas permissions.${C_RESET}"
-        echo -e "  ${C_DIM}Please run this script as root or with a user that has doas access.${C_RESET}\n"
+        printf '\n  %s%s Insufficient privileges: unable to obtain doas permissions.%s\n' "$C_ERR" "$ICON_ERR" "$C_RESET"
+        printf '  %sPlease run this script as root or with a user that has doas access.%s\n\n' "$C_DIM" "$C_RESET"
         exit 1
     fi
 fi
 
 # Wait if another apt/dpkg process holds a lock (animated spinner + live timer)
-if pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; then
+if is_apt_locked; then
     LOCK_START=$SECONDS
     LOCK_FRAMES=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     LOCK_IDX=0
     tput civis 2>/dev/null || true
-    echo ""
-    while pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; do
+    printf '\n'
+    while is_apt_locked; do
         for _ in 1 2 3 4 5; do
             LOCK_ELAPSED=$(( SECONDS - LOCK_START ))
-            printf "\r\033[K  ${C_WARN}%s${C_RESET} Background package manager active – waiting for lock... ${C_DIM}(%ds)${C_RESET}" \
-                "${LOCK_FRAMES[$LOCK_IDX]}" "$LOCK_ELAPSED"
+            printf '\r\033[K  %s%s%s Background package manager active – waiting for lock... %s(%ds)%s' \
+                "$C_WARN" "${LOCK_FRAMES[$LOCK_IDX]}" "$C_RESET" "$C_DIM" "$LOCK_ELAPSED" "$C_RESET"
             LOCK_IDX=$(( (LOCK_IDX + 1) % ${#LOCK_FRAMES[@]} ))
             sleep 0.2
         done
     done
     LOCK_ELAPSED=$(( SECONDS - LOCK_START ))
-    printf "\r\033[K  ${C_OK}${ICON_OK}${C_RESET} Package manager lock released ${C_DIM}(waited %ds)${C_RESET}\n" "$LOCK_ELAPSED"
+    printf '\r\033[K  %s%s%s Package manager lock released %s(waited %ds)%s\n' \
+        "$C_OK" "$ICON_OK" "$C_RESET" "$C_DIM" "$LOCK_ELAPSED" "$C_RESET"
     tput cnorm 2>/dev/null || true
 fi
 
@@ -258,32 +305,52 @@ fi
 # STEP 1: UPDATE PACKAGE LISTS
 # ==============================================================================
 print_step 1 5 "Updating package lists (apt update)"
-run_root apt update
+run_root apt -o DPkg::Lock::Timeout=60 update
 
 # ==============================================================================
 # STEP 2: ANALYZE AVAILABLE UPDATES & CHANGELOGS
 # ==============================================================================
 print_step 2 5 "Analyzing available package updates"
 
+if ! RAW_UPGRADES=$(LC_ALL=C apt list --upgradeable 2>/dev/null); then
+    printf '  %s%s Failed to query upgradeable packages.%s\n\n' "$C_ERR" "$ICON_ERR" "$C_RESET"
+    exit 1
+fi
+
 mapfile -t UPGRADE_LINES < <(
-    LC_ALL=C apt list --upgradeable 2>/dev/null | awk '
-        NR > 1 && NF > 0 {
+    printf '%s\n' "$RAW_UPGRADES" | awk '
+        /\[upgradable from: / && NF >= 3 {
             split($1, p, "/")
             pkg = p[1]
             new_ver = $2
+            arch = $3
             old_ver = "unknown"
             if (match($0, /\[upgradable from: [^]]+\]/)) {
                 old_ver = substr($0, RSTART + 18, RLENGTH - 19)
             }
-            print pkg "|" old_ver "|" new_ver
+            if (pkg ~ /^[a-z0-9][a-z0-9.+:-]*$/) {
+                print pkg "|" arch "|" old_ver "|" new_ver
+            }
         }
-    ' | sort
+    ' | sort -u
 )
 
 TOTAL_PKGS=${#UPGRADE_LINES[@]}
 
 if [ "$TOTAL_PKGS" -gt 0 ]; then
-    PKG_NAMES=$(printf '%s\n' "${UPGRADE_LINES[@]}" | cut -d'|' -f1)
+    # Track duplicate package names (multi-arch) and build deduplicated array
+    declare -A PKG_COUNT
+    declare -a UNIQUE_PKGS=()
+    for ENTRY in "${UPGRADE_LINES[@]}"; do
+        IFS='|' read -r P_NAME _ _ _ <<< "$ENTRY"
+        if [ -z "${PKG_COUNT[$P_NAME]:-}" ]; then
+            PKG_COUNT["$P_NAME"]=1
+            UNIQUE_PKGS+=("$P_NAME")
+        else
+            PKG_COUNT["$P_NAME"]=$(( PKG_COUNT["$P_NAME"] + 1 ))
+        fi
+    done
+    TOTAL_UNIQUE=${#UNIQUE_PKGS[@]}
 
     # 1. Fetch all package descriptions in a single apt-cache call
     declare -A PKG_DESC
@@ -292,7 +359,7 @@ if [ "$TOTAL_PKGS" -gt 0 ]; then
             PKG_DESC["$P_NAME"]="$P_DESC"
         fi
     done < <(
-        LC_ALL=C apt-cache show $PKG_NAMES 2>/dev/null | awk '
+        LC_ALL=C apt-cache show -- "${UNIQUE_PKGS[@]}" 2>/dev/null | awk '
             /^Package: / { pkg = substr($0, 10) }
             /^Description(-en)?: / {
                 if (pkg != "") {
@@ -306,56 +373,76 @@ if [ "$TOTAL_PKGS" -gt 0 ]; then
     )
 
     # 2. Fetch changelogs in parallel (8 workers, 10s timeout) with live progress bar
-    start_progress_bar "Fetching changelogs" "$TOTAL_PKGS" "$TMP_CL_DIR"
+    start_progress_bar "Fetching changelogs" "$TOTAL_UNIQUE" "$TMP_CL_DIR"
     export TMP_CL_DIR
-    printf '%s\n' $PKG_NAMES | xargs -r -n 1 -P 8 bash -c '
+    # shellcheck disable=SC2016 # Intentional: variables expand inside child bash -c
+    printf '%s\0' "${UNIQUE_PKGS[@]}" | xargs -0 -r -n 1 -P 8 bash -c '
         PKG="$1"
-        CL_TEXT=$(timeout 10 apt-get changelog "$PKG" 2>/dev/null | sed -e "/^ -- /q" | grep -E "^[[:space:]]+\*" | head -n 6 || true)
+        FILE_KEY="${PKG//:/_}"
+        CL_TEXT=$(timeout 10 apt-get changelog -- "$PKG" 2>/dev/null | sed -e "/^ -- /q" | grep -E "^[[:space:]]+\*" | head -n 6 || true)
         if [ -n "$CL_TEXT" ]; then
-            printf "%s\n" "$CL_TEXT" > "$TMP_CL_DIR/$PKG"
+            printf "%s\n" "$CL_TEXT" > "$TMP_CL_DIR/$FILE_KEY"
         else
-            echo "  * No changelog details available (e.g., third-party repo)." > "$TMP_CL_DIR/$PKG"
+            printf "  * No changelog details available (e.g., third-party repo).\n" > "$TMP_CL_DIR/$FILE_KEY"
         fi
     ' _
     stop_progress_bar
 
-    echo -e "  ${C_OK}${ICON_OK}${C_RESET} ${C_BOLD}${TOTAL_PKGS} package(s)${C_RESET} ready for upgrade:\n"
+    printf '  %s%s%s %s%d package(s)%s ready for upgrade:\n\n' \
+        "$C_OK" "$ICON_OK" "$C_RESET" "$C_BOLD" "$TOTAL_PKGS" "$C_RESET"
 
     # 3. Display formatted package cards
     IDX=1
     for ENTRY in "${UPGRADE_LINES[@]}"; do
-        IFS='|' read -r PKG OLD_VER NEW_VER <<< "$ENTRY"
+        IFS='|' read -r PKG ARCH OLD_VER NEW_VER <<< "$ENTRY"
         DESC="${PKG_DESC[$PKG]:-No description available.}"
-
-        echo -e "  ${C_ACCENT}┌─ [${IDX}/${TOTAL_PKGS}]${C_RESET} ${C_BOLD}${PKG}${C_RESET}  ${C_DIM}(${C_RESET}${C_ERR}${OLD_VER}${C_RESET} ${C_DIM}→${C_RESET} ${C_OK}${NEW_VER}${C_RESET}${C_DIM})${C_RESET}"
-        echo -e "  ${C_ACCENT}│${C_RESET}  ${C_DIM}Purpose:${C_RESET} ${DESC}"
-        echo -e "  ${C_ACCENT}│${C_RESET}  ${C_DIM}Changes:${C_RESET}"
-        if [ -f "$TMP_CL_DIR/$PKG" ]; then
-            while IFS= read -r CL_LINE; do
-                echo -e "  ${C_ACCENT}│${C_RESET}  ${CL_LINE}"
-            done < "$TMP_CL_DIR/$PKG"
+        # Strip raw ESC/CR characters from external metadata to prevent terminal injection
+        DESC="${DESC//$'\033'/}"
+        DESC="${DESC//$'\r'/}"
+        PKG_LABEL="$PKG"
+        if [ "${PKG_COUNT[$PKG]:-1}" -gt 1 ]; then
+            PKG_LABEL="${PKG} (${ARCH})"
         fi
-        echo -e "  ${C_ACCENT}└────────────────────────────────────────────────────────────────────${C_RESET}"
+        FILE_KEY="${PKG//:/_}"
+
+        printf '  %s┌─ [%d/%d]%s %s%s%s  %s(%s%s%s%s %s→%s %s%s%s%s)%s\n' \
+            "$C_ACCENT" "$IDX" "$TOTAL_PKGS" "$C_RESET" "$C_BOLD" "$PKG_LABEL" "$C_RESET" \
+            "$C_DIM" "$C_RESET" "$C_ERR" "$OLD_VER" "$C_RESET" "$C_DIM" "$C_RESET" \
+            "$C_OK" "$NEW_VER" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %s│%s  %sPurpose:%s %s\n' "$C_ACCENT" "$C_RESET" "$C_DIM" "$C_RESET" "$DESC"
+        printf '  %s│%s  %sChanges:%s\n' "$C_ACCENT" "$C_RESET" "$C_DIM" "$C_RESET"
+        if [ -f "$TMP_CL_DIR/$FILE_KEY" ]; then
+            while IFS= read -r CL_LINE; do
+                CL_LINE="${CL_LINE//$'\033'/}"
+                CL_LINE="${CL_LINE//$'\r'/}"
+                printf '  %s│%s  %s\n' "$C_ACCENT" "$C_RESET" "$CL_LINE"
+            done < "$TMP_CL_DIR/$FILE_KEY"
+        fi
+        printf '  %s└────────────────────────────────────────────────────────────────────%s\n' "$C_ACCENT" "$C_RESET"
         IDX=$((IDX + 1))
     done
 
-    echo ""
-    read -r -n 1 -s -p "$(echo -e "  ${C_WARN}${ICON_ARROW}${C_RESET} Press any key to start the upgrade ${C_DIM}(CTRL+C to cancel)${C_RESET}...")"
-    echo ""
+    printf '\n'
+    if ! read -r -n 1 -s -p "  ${C_WARN}${ICON_ARROW}${C_RESET} Press any key to start the upgrade ${C_DIM}(CTRL+C to cancel)${C_RESET}..."; then
+        printf '\n\n  %sOperation canceled.%s\n\n' "$C_DIM" "$C_RESET"
+        exit 0
+    fi
+    printf '\n'
 
     # ==========================================================================
     # STEP 3: UPGRADE SYSTEM
     # ==========================================================================
     print_step 3 5 "Upgrading system (apt full-upgrade)"
-    run_root apt full-upgrade
+    run_root apt -o DPkg::Lock::Timeout=60 full-upgrade
 
     # ==========================================================================
     # STEP 4: CLEAN UP SYSTEM
     # ==========================================================================
     print_step 4 5 "Removing unused packages & cleaning cache"
-    run_root apt --purge autoremove && run_root apt clean
+    run_root apt -o DPkg::Lock::Timeout=60 --purge autoremove
+    run_root apt clean
 else
-    echo -e "  ${C_OK}${ICON_OK} System is already up to date – no package updates available.${C_RESET}"
+    printf '  %s%s System is already up to date – no package updates available.%s\n' "$C_OK" "$ICON_OK" "$C_RESET"
 fi
 
 # ==============================================================================
@@ -363,9 +450,9 @@ fi
 # ==============================================================================
 print_step 5 5 "Optimizing file system (fstrim)"
 if command -v fstrim >/dev/null 2>&1; then
-    run_root fstrim -av || echo -e "  ${C_DIM}fstrim skipped (not supported on this file system/container).${C_RESET}"
+    run_root fstrim -av || printf '  %sfstrim skipped (not supported on this file system/container).%s\n' "$C_DIM" "$C_RESET"
 else
-    echo -e "  ${C_DIM}fstrim skipped (not installed on this system).${C_RESET}"
+    printf '  %sfstrim skipped (not installed on this system).%s\n' "$C_DIM" "$C_RESET"
 fi
 
 # ==============================================================================
@@ -374,65 +461,89 @@ fi
 DURATION_STR=$(format_duration "$SECONDS")
 
 print_summary_stats() {
-    echo -e "  ${C_DIM}Duration:${C_RESET}  ${C_BOLD}${DURATION_STR}${C_RESET}   ${C_DIM}│   Packages:${C_RESET} ${C_BOLD}${TOTAL_PKGS}${C_RESET}"
+    printf '  %sDuration:%s  %s%s%s   %s│   Packages:%s %s%d%s\n' \
+        "$C_DIM" "$C_RESET" "$C_BOLD" "$DURATION_STR" "$C_RESET" \
+        "$C_DIM" "$C_RESET" "$C_BOLD" "$TOTAL_PKGS" "$C_RESET"
 }
 
-echo ""
+printf '\n'
 if [ -f /var/run/reboot-required ]; then
-    echo -e "${C_ERR}╭──────────────────────────────────────────────────────────────────────╮${C_RESET}"
-    echo -e "${C_ERR}│  ${ICON_WARN}  FINISHED — SYSTEM REBOOT REQUIRED                                │${C_RESET}"
-    echo -e "${C_ERR}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
+    printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_ERR" "$C_RESET"
+    printf '%s│  %s  FINISHED — SYSTEM REBOOT REQUIRED                                │%s\n' "$C_ERR" "$ICON_WARN" "$C_RESET"
+    printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_ERR" "$C_RESET"
     print_summary_stats
     if [ -f /var/run/reboot-required.pkgs ]; then
-        TRIGGERS=$(sort -u /var/run/reboot-required.pkgs | paste -sd ', ' -)
-        echo -e "  ${C_WARN}Triggers:${C_RESET}  ${TRIGGERS}"
+        TRIGGERS=$(sort -u /var/run/reboot-required.pkgs | paste -sd ',' - | sed 's/,/, /g')
+        printf '  %sTriggers:%s  %s\n' "$C_WARN" "$C_RESET" "$TRIGGERS"
     fi
-    echo ""
+    printf '\n'
 
     while true; do
-        read -r -p "$(echo -e "  ${C_WARN}${ICON_ARROW}${C_RESET} Reboot: ${C_BOLD}[N]${C_RESET} Now  |  ${C_BOLD}[T]${C_RESET} Time (HH:MM)  |  ${C_BOLD}[A]${C_RESET} Abort: ")" choice
+        if ! read -r -p "  ${C_WARN}${ICON_ARROW}${C_RESET} Reboot: ${C_BOLD}[N]${C_RESET} Now  |  ${C_BOLD}[T]${C_RESET} Time (HH:MM)  |  ${C_BOLD}[A]${C_RESET} Abort: " choice; then
+            printf '\n  %s%s Reboot postponed. Please reboot manually soon.%s\n\n' "$C_WARN" "$ICON_WARN" "$C_RESET"
+            exit 0
+        fi
         case "$choice" in
             [Nn])
-                echo ""
+                printf '\n'
                 tput civis 2>/dev/null || true
                 for SEC in 3 2 1; do
-                    printf "\r\033[K  ${C_WARN}${ICON_WARN}${C_RESET} System rebooting in ${C_BOLD}%d${C_RESET}... ${C_DIM}(CTRL+C to cancel)${C_RESET}" "$SEC"
+                    printf '\r\033[K  %s%s%s System rebooting in %s%d%s... %s(CTRL+C to cancel)%s' \
+                        "$C_WARN" "$ICON_WARN" "$C_RESET" "$C_BOLD" "$SEC" "$C_RESET" "$C_DIM" "$C_RESET"
                     sleep 1
                 done
-                printf "\r\033[K  ${C_OK}${ICON_OK}${C_RESET} System is rebooting now...\n\n"
+                printf '\r\033[K  %s%s%s System is rebooting now...\n\n' "$C_OK" "$ICON_OK" "$C_RESET"
                 tput cnorm 2>/dev/null || true
-                run_root shutdown -r now
+                if command -v shutdown >/dev/null 2>&1; then
+                    run_root shutdown -r now
+                elif command -v systemctl >/dev/null 2>&1; then
+                    run_root systemctl reboot
+                else
+                    printf '  %s%s Neither '\''shutdown'\'' nor '\''systemctl'\'' found. Please reboot manually.%s\n\n' \
+                        "$C_ERR" "$ICON_ERR" "$C_RESET"
+                    exit 1
+                fi
                 break
                 ;;
             [Tt])
-                read -r -p "$(echo -e "  ${C_ACCENT}${ICON_ARROW}${C_RESET} Desired reboot time ${C_DIM}(HH:MM)${C_RESET}: ")" time
+                if ! command -v shutdown >/dev/null 2>&1; then
+                    printf '  %s%s '\''shutdown'\'' command not found; scheduled reboot is unavailable.%s\n' \
+                        "$C_ERR" "$ICON_ERR" "$C_RESET"
+                    continue
+                fi
+                if ! read -r -p "  ${C_ACCENT}${ICON_ARROW}${C_RESET} Desired reboot time ${C_DIM}(HH:MM)${C_RESET}: " time; then
+                    printf '\n  %s%s Reboot postponed. Please reboot manually soon.%s\n\n' "$C_WARN" "$ICON_WARN" "$C_RESET"
+                    exit 0
+                fi
                 if [[ "$time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-                    echo ""
+                    printf '\n'
                     run_root shutdown -r "$time"
-                    echo -e "  ${C_OK}${ICON_OK} Reboot scheduled for ${C_BOLD}${time}${C_RESET}${C_OK}.${C_RESET}\n"
+                    printf '  %s%s Reboot scheduled for %s%s%s%s.%s\n\n' \
+                        "$C_OK" "$ICON_OK" "$C_BOLD" "$time" "$C_RESET" "$C_OK" "$C_RESET"
                     sleep 1
                     break
                 else
-                    echo -e "  ${C_ERR}${ICON_ERR} Invalid time format '$time'. Please enter HH:MM (00:00 - 23:59).${C_RESET}"
+                    printf '  %s%s Invalid time format '\''%s'\''. Please enter HH:MM (00:00 - 23:59).%s\n' \
+                        "$C_ERR" "$ICON_ERR" "$time" "$C_RESET"
                 fi
                 ;;
             [Aa])
-                echo -e "\n  ${C_WARN}${ICON_WARN} Reboot postponed. Please reboot manually soon.${C_RESET}\n"
+                printf '\n  %s%s Reboot postponed. Please reboot manually soon.%s\n\n' "$C_WARN" "$ICON_WARN" "$C_RESET"
                 exit 0
                 ;;
             *)
-                echo -e "  ${C_ERR}${ICON_ERR} Invalid input. Please choose N, T, or A.${C_RESET}"
+                printf '  %s%s Invalid input. Please choose N, T, or A.%s\n' "$C_ERR" "$ICON_ERR" "$C_RESET"
                 ;;
         esac
     done
 else
-    echo -e "${C_OK}╭──────────────────────────────────────────────────────────────────────╮${C_RESET}"
+    printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_OK" "$C_RESET"
     if [ "$TOTAL_PKGS" -eq 0 ]; then
-        echo -e "${C_OK}│  ${ICON_OK}  FINISHED — NO UPDATES AVAILABLE, NOTHING TO DO                   │${C_RESET}"
+        printf '%s│  %s  FINISHED — NO UPDATES AVAILABLE, NOTHING TO DO                   │%s\n' "$C_OK" "$ICON_OK" "$C_RESET"
     else
-        echo -e "${C_OK}│  ${ICON_OK}  FINISHED — NO REBOOT REQUIRED                                    │${C_RESET}"
+        printf '%s│  %s  FINISHED — NO REBOOT REQUIRED                                    │%s\n' "$C_OK" "$ICON_OK" "$C_RESET"
     fi
-    echo -e "${C_OK}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
+    printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_OK" "$C_RESET"
     print_summary_stats
-    echo ""
+    printf '\n'
 fi
