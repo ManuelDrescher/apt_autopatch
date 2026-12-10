@@ -10,12 +10,18 @@ Running blind `apt upgrade` commands on servers or workstations makes it easy to
 - Offers either a **guided review mode** (with parallel changelog previews before upgrading) or a **superquiet hands-off mode** (zero confirmation prompts, compact single-screen progress).
 - Handles package cleanup, SSD trimming, and reboot scheduling cleanly and safely.
 
-## Variants
+## Which Script Should I Use?
 
-| Script | Best for | Confirmation prompts | Output style | Reboot prompt |
-| :--- | :--- | :--- | :--- | :--- |
-| **`apt_autopatch.sh`** | Servers & workstations where you want to inspect updates first | Start prompt, pre-upgrade pause, standard `apt` prompts | Full package cards with descriptions & changelogs + live `apt` output | Yes (`[N]` / `[T]` / `[A]`) |
-| **`apt_autopatch_superquiet.sh`** | Fast, hands-off patching without typing "yes" | **None** during updates (`-y`, non-interactive `debconf`/`dpkg`/`ucf`/`needrestart`/`apt-listchanges`); only asks to acknowledge if local config files were kept | Compact single-screen progress with animated spinners (shows last 25 log lines on error; highlights kept configs + `diff` command) | Yes (`[N]` / `[T]` / `[A]`) |
+- **`apt_autopatch.sh`** — Interactive mode to review package descriptions and changelogs before upgrading.
+- **`apt_autopatch_superquiet.sh`** — Hands-off mode that runs straight through without "yes" prompts.
+
+| | `apt_autopatch.sh` | `apt_autopatch_superquiet.sh` |
+| :--- | :--- | :--- |
+| **Update prompts** | Interactive (start, review, `apt`) | None |
+| **Changelog preview** | Yes (parallel package cards) | No (skipped for speed) |
+| **APT output** | Full live output | Compact spinner (log on error) |
+| **Modified config files** | Interactive `dpkg` prompt | Kept safely + review notice (`[Enter]`) |
+| **Reboot selection** | `Now` / `Time` / `Abort` | `Now` / `Time` / `Abort` |
 
 ## Key Features
 
@@ -23,7 +29,8 @@ Running blind `apt upgrade` commands on servers or workstations makes it easy to
 - **Lock-Aware Execution:** Automatically detects running background package managers (`apt`, `apt-get`, `dpkg`, `unattended-upgrades`) and waits with an animated live timer until the lock is released.
 - **Parallel Changelog Preview (`apt_autopatch.sh`):** Fetches package descriptions in one batch and pulls recent changelog entries across 8 parallel workers (with a 10-second per-package timeout and a live progress bar).
 - **Review-Before-Upgrade Gate (`apt_autopatch.sh`):** Renders color-coded package cards (`old version → new version`, description, and changelog highlights) and pauses so you can inspect everything or abort with `Ctrl+C` before upgrading.
-- **Hands-Off Non-Interactive Mode (`apt_autopatch_superquiet.sh`):** Skips changelog fetching, confirmation gates, and verbose `apt` output; runs `apt-get` fully non-interactively (keeping modified local config files via `--force-confdef`/`--force-confold` and `UCF_FORCE_CONFFOLD=1`, auto-restarting services via `NEEDRESTART_MODE=a`), keeps `sudo` credentials refreshed during long upgrades, and captures command output to display diagnostics if a step fails. If any package ships a newer default config alongside a kept local file (`*.dpkg-dist` / `*.ucf-dist`), a dedicated notice box lists both paths with ready-to-run `diff -u` commands and requires confirmation (`[Enter]`) before proceeding to the reboot prompt.
+- **Hands-Off Execution (`apt_autopatch_superquiet.sh`):** Runs `apt-get` completely non-interactively (`-y`, `DEBIAN_FRONTEND=noninteractive`, `NEEDRESTART_MODE=a`, `APT_LISTCHANGES_FRONTEND=none`) with compact spinners, keeps `sudo` credentials refreshed during long upgrades, and prints the last 25 log lines if any step fails.
+- **Safe Config File Protection (`apt_autopatch_superquiet.sh`):** Never overwrites modified local configs (`--force-confdef`/`--force-confold`, `UCF_FORCE_CONFFOLD=1`). Any newly saved `*.dpkg-dist`/`*.ucf-dist` files are highlighted in a notice box with ready-to-run `diff -u` commands and require acknowledgement (`[Enter]`) before continuing to the reboot prompt.
 - **Automated Cleanup & SSD TRIM:** Purges unused dependencies, clears the APT cache, and runs `fstrim` (gracefully skipping if unavailable or unsupported, such as in containers).
 - **Automatic Release-Info Handling:** If a GPG-signed repository changes metadata (e.g., Debian `Suite: stable → oldstable`), `apt-get update` is retried automatically with `--allow-releaseinfo-change` and the exact change is reported in the completion summary — no manual intervention needed.
 - **Held-Back & Phased Update Detection:** Identifies packages held back (`apt-mark hold` / dependency holds) or deferred via Ubuntu phased updates, lists them clearly instead of falsely reporting the system as completely up to date, and excludes them from misleading upgrade previews.
