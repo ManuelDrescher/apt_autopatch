@@ -19,6 +19,7 @@ ICON_ARROW="▸"
 
 TMP_CL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/apt_changelogs_XXXXXX")
 PROGRESS_PID=""
+declare -a RELEASEINFO_CHANGES=()
 
 cleanup() {
     if [ -n "$PROGRESS_PID" ]; then
@@ -70,6 +71,42 @@ run_root() {
     else
         "$@"
     fi
+}
+
+parse_releaseinfo_changes() {
+    local LOG_FILE="$1"
+    [ -f "$LOG_FILE" ] || return 0
+    awk '
+        BEGIN {
+            q = sprintf("%c", 39)
+            prefix = "Repository " q
+            sep1 = q " changed its " q
+            sep2 = q " value from " q
+            sep3 = q " to " q
+        }
+        index($0, prefix) && index($0, sep1) && index($0, sep2) && index($0, sep3) {
+            pos = index($0, prefix)
+            rest = substr($0, pos + length(prefix))
+            p1 = index(rest, sep1)
+            if (!p1) next
+            repo = substr(rest, 1, p1 - 1)
+            rest = substr(rest, p1 + length(sep1))
+            p2 = index(rest, sep2)
+            if (!p2) next
+            field = substr(rest, 1, p2 - 1)
+            rest = substr(rest, p2 + length(sep2))
+            p3 = index(rest, sep3)
+            if (!p3) next
+            old_val = substr(rest, 1, p3 - 1)
+            rest = substr(rest, p3 + length(sep3))
+            p4 = index(rest, q)
+            if (!p4) next
+            new_val = substr(rest, 1, p4 - 1)
+            if (repo != "" && field != "") {
+                print repo "|" field "|" old_val "|" new_val
+            }
+        }
+    ' "$LOG_FILE" | sort -u
 }
 
 is_apt_locked() {
@@ -305,7 +342,20 @@ fi
 # STEP 1: UPDATE PACKAGE LISTS
 # ==============================================================================
 print_step 1 5 "Updating package lists (apt update)"
-run_root apt -o DPkg::Lock::Timeout=60 update
+UPDATE_LOG="$TMP_CL_DIR/apt_update.log"
+if run_root env LC_ALL=C apt-get -o DPkg::Lock::Timeout=60 update 2>&1 | tee "$UPDATE_LOG"; then
+    mapfile -t RELEASEINFO_CHANGES < <(parse_releaseinfo_changes "$UPDATE_LOG")
+else
+    mapfile -t RELEASEINFO_CHANGES < <(parse_releaseinfo_changes "$UPDATE_LOG")
+    if [ "${#RELEASEINFO_CHANGES[@]}" -gt 0 ]; then
+        printf '\n  %s%s%s Repository metadata changed – accepting change automatically...\n\n' \
+            "$C_WARN" "$ICON_WARN" "$C_RESET"
+        run_root env LC_ALL=C apt-get -o DPkg::Lock::Timeout=60 update --allow-releaseinfo-change
+    else
+        exit 1
+    fi
+fi
+rm -f -- "$UPDATE_LOG"
 
 # ==============================================================================
 # STEP 2: ANALYZE AVAILABLE UPDATES & CHANGELOGS
@@ -317,7 +367,41 @@ if ! RAW_UPGRADES=$(LC_ALL=C apt list --upgradeable 2>/dev/null); then
     exit 1
 fi
 
-mapfile -t UPGRADE_LINES < <(
+# Detect packages held back (apt-mark hold / dependencies) or deferred due to phasing
+declare -a HELD_PKGS=()
+declare -A IS_HELD=()
+HELD_COUNT=0
+HELD_LIST=""
+if command -v apt-get >/dev/null 2>&1; then
+    SIM_OUT=$(LC_ALL=C apt-get -s dist-upgrade 2>/dev/null || true)
+    mapfile -t HELD_PKGS < <(
+        printf '%s\n' "$SIM_OUT" | awk '
+            /^The following (packages have been kept back|upgrades have been deferred due to phasing):/ { in_held = 1; next }
+            in_held && /^  / {
+                for (i = 1; i <= NF; i++) {
+                    if ($i != "") print $i
+                }
+                next
+            }
+            in_held { in_held = 0 }
+        ' | sort -u
+    )
+    for H_PKG in "${HELD_PKGS[@]}"; do
+        IS_HELD["$H_PKG"]=1
+    done
+    HELD_COUNT=${#HELD_PKGS[@]}
+    if [ "$HELD_COUNT" -eq 0 ]; then
+        NOT_UPGRADED=$(printf '%s\n' "$SIM_OUT" | awk '/not upgraded\./ { for (i = 1; i <= NF; i++) if ($i == "not" && $(i + 1) == "upgraded.") print $(i - 1) }' | tail -n 1)
+        if [[ "${NOT_UPGRADED:-}" =~ ^[0-9]+$ ]] && [ "$NOT_UPGRADED" -gt 0 ]; then
+            HELD_COUNT="$NOT_UPGRADED"
+        fi
+    fi
+    if [ "${#HELD_PKGS[@]}" -gt 0 ]; then
+        HELD_LIST=$(printf '%s\n' "${HELD_PKGS[@]}" | paste -sd ',' - | sed 's/,/, /g')
+    fi
+fi
+
+mapfile -t ALL_UPGRADE_LINES < <(
     printf '%s\n' "$RAW_UPGRADES" | awk '
         /\[upgradable from: / && NF >= 3 {
             split($1, p, "/")
@@ -334,6 +418,16 @@ mapfile -t UPGRADE_LINES < <(
         }
     ' | sort -u
 )
+
+# Exclude held-back / phased packages so only actually installable updates are shown as ready
+declare -a UPGRADE_LINES=()
+for ENTRY in "${ALL_UPGRADE_LINES[@]}"; do
+    IFS='|' read -r P_NAME P_ARCH _ _ <<< "$ENTRY"
+    if [ -n "${IS_HELD[$P_NAME]:-}" ] || [ -n "${IS_HELD[${P_NAME}:${P_ARCH}]:-}" ]; then
+        continue
+    fi
+    UPGRADE_LINES+=("$ENTRY")
+done
 
 TOTAL_PKGS=${#UPGRADE_LINES[@]}
 
@@ -422,6 +516,14 @@ if [ "$TOTAL_PKGS" -gt 0 ]; then
         IDX=$((IDX + 1))
     done
 
+    if [ "$HELD_COUNT" -gt 0 ]; then
+        printf '\n  %s%s%s %s%d package(s)%s held back / deferred (phasing or hold — will not be upgraded):\n' \
+            "$C_WARN" "$ICON_WARN" "$C_RESET" "$C_BOLD" "$HELD_COUNT" "$C_RESET"
+        if [ -n "$HELD_LIST" ]; then
+            printf '    %s%s%s\n' "$C_DIM" "$HELD_LIST" "$C_RESET"
+        fi
+    fi
+
     printf '\n'
     if ! read -r -n 1 -s -p "  ${C_WARN}${ICON_ARROW}${C_RESET} Press any key to start the upgrade ${C_DIM}(CTRL+C to cancel)${C_RESET}..."; then
         printf '\n\n  %sOperation canceled.%s\n\n' "$C_DIM" "$C_RESET"
@@ -442,7 +544,15 @@ if [ "$TOTAL_PKGS" -gt 0 ]; then
     run_root apt -o DPkg::Lock::Timeout=60 --purge autoremove
     run_root apt clean
 else
-    printf '  %s%s System is already up to date – no package updates available.%s\n' "$C_OK" "$ICON_OK" "$C_RESET"
+    if [ "$HELD_COUNT" -gt 0 ]; then
+        printf '  %s%s%s No installable updates right now – %s%d package(s)%s held back / deferred (phasing or hold).\n' \
+            "$C_WARN" "$ICON_WARN" "$C_RESET" "$C_BOLD" "$HELD_COUNT" "$C_RESET"
+        if [ -n "$HELD_LIST" ]; then
+            printf '    %s%s%s\n' "$C_DIM" "$HELD_LIST" "$C_RESET"
+        fi
+    else
+        printf '  %s%s System is already up to date – no package updates available.%s\n' "$C_OK" "$ICON_OK" "$C_RESET"
+    fi
 fi
 
 # ==============================================================================
@@ -464,6 +574,33 @@ print_summary_stats() {
     printf '  %sDuration:%s  %s%s%s   %s│   Packages:%s %s%d%s\n' \
         "$C_DIM" "$C_RESET" "$C_BOLD" "$DURATION_STR" "$C_RESET" \
         "$C_DIM" "$C_RESET" "$C_BOLD" "$TOTAL_PKGS" "$C_RESET"
+    if [ "$HELD_COUNT" -gt 0 ]; then
+        if [ -n "$HELD_LIST" ]; then
+            printf '  %sHeld back:%s %s%d%s %s(%s)%s\n' \
+                "$C_WARN" "$C_RESET" "$C_BOLD" "$HELD_COUNT" "$C_RESET" "$C_DIM" "$HELD_LIST" "$C_RESET"
+        else
+            printf '  %sHeld back:%s %s%d package(s)%s %s(held or deferred due to phasing)%s\n' \
+                "$C_WARN" "$C_RESET" "$C_BOLD" "$HELD_COUNT" "$C_RESET" "$C_DIM" "$C_RESET"
+        fi
+    fi
+}
+
+print_releaseinfo_notice() {
+    if [ "${#RELEASEINFO_CHANGES[@]}" -gt 0 ]; then
+        printf '\n  %s%s%s %sRepository metadata updated automatically:%s\n' \
+            "$C_WARN" "$ICON_WARN" "$C_RESET" "$C_BOLD" "$C_RESET"
+        local ENTRY REPO FIELD OLD_VAL NEW_VAL
+        for ENTRY in "${RELEASEINFO_CHANGES[@]}"; do
+            IFS='|' read -r REPO FIELD OLD_VAL NEW_VAL <<< "$ENTRY"
+            REPO="${REPO//$'\033'/}"; REPO="${REPO//$'\r'/}"
+            FIELD="${FIELD//$'\033'/}"; FIELD="${FIELD//$'\r'/}"
+            OLD_VAL="${OLD_VAL//$'\033'/}"; OLD_VAL="${OLD_VAL//$'\r'/}"
+            NEW_VAL="${NEW_VAL//$'\033'/}"; NEW_VAL="${NEW_VAL//$'\r'/}"
+            printf '     %s•%s %s: %s %s'\''%s'\''%s → %s'\''%s'\''%s\n' \
+                "$C_WARN" "$C_RESET" "$REPO" "$FIELD" \
+                "$C_DIM" "$OLD_VAL" "$C_RESET" "$C_OK" "$NEW_VAL" "$C_RESET"
+        done
+    fi
 }
 
 printf '\n'
@@ -476,6 +613,7 @@ if [ -f /var/run/reboot-required ]; then
         TRIGGERS=$(sort -u /var/run/reboot-required.pkgs | paste -sd ',' - | sed 's/,/, /g')
         printf '  %sTriggers:%s  %s\n' "$C_WARN" "$C_RESET" "$TRIGGERS"
     fi
+    print_releaseinfo_notice
     printf '\n'
 
     while true; do
@@ -537,13 +675,20 @@ if [ -f /var/run/reboot-required ]; then
         esac
     done
 else
-    printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_OK" "$C_RESET"
-    if [ "$TOTAL_PKGS" -eq 0 ]; then
+    if [ "$TOTAL_PKGS" -eq 0 ] && [ "$HELD_COUNT" -gt 0 ]; then
+        printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_WARN" "$C_RESET"
+        printf '%s│  %s  FINISHED — NO INSTALLABLE UPDATES (HELD BACK / PHASED)           │%s\n' "$C_WARN" "$ICON_WARN" "$C_RESET"
+        printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_WARN" "$C_RESET"
+    elif [ "$TOTAL_PKGS" -eq 0 ]; then
+        printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_OK" "$C_RESET"
         printf '%s│  %s  FINISHED — NO UPDATES AVAILABLE, NOTHING TO DO                   │%s\n' "$C_OK" "$ICON_OK" "$C_RESET"
+        printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_OK" "$C_RESET"
     else
+        printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_OK" "$C_RESET"
         printf '%s│  %s  FINISHED — NO REBOOT REQUIRED                                    │%s\n' "$C_OK" "$ICON_OK" "$C_RESET"
+        printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_OK" "$C_RESET"
     fi
-    printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_OK" "$C_RESET"
     print_summary_stats
+    print_releaseinfo_notice
     printf '\n'
 fi
