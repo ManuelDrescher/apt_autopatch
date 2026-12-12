@@ -2,7 +2,7 @@
 
 Human-friendly Bash scripts for safely updating, cleaning, and maintaining Debian and Debian-based Linux systems (e.g., Debian, Ubuntu, Raspberry Pi OS, Linux Mint, Proxmox).
 
-<p align="center"><img src="assets/apt_autopatch.png" alt="u5gmax-bandfixer interactive menu" width="400"></p>
+<p align="center"><img src="assets/apt_autopatch.png" alt="u5gmax-bandfixer interactive menu" width="600"></p>
 
 ## Purpose
 
