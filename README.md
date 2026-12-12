@@ -2,6 +2,8 @@
 
 Human-friendly Bash scripts for safely updating, cleaning, and maintaining Debian and Debian-based Linux systems (e.g., Debian, Ubuntu, Raspberry Pi OS, Linux Mint, Proxmox).
 
+<p align="center"><img src="assets/apt_autopatch.png" alt="u5gmax-bandfixer interactive menu" width="400"></p>
+
 ## Purpose
 
 Running blind `apt upgrade` commands on servers or workstations makes it easy to miss breaking changes, forget cleanup steps, or overlook pending kernel reboots. **`apt_autopatch`** streamlines routine system maintenance into a clean, reliable workflow:
