@@ -59,3 +59,7 @@ apt_autopatch
 # or
 apt_autopatch_superquiet
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
