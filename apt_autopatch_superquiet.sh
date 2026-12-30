@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Manuel Drescher
+# https://github.com/ManuelDrescher/apt_autopatch
 
 # Exit on error, undefined vars, pipe failures
 set -euo pipefail
